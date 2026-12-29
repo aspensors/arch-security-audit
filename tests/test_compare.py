@@ -27,7 +27,40 @@ class ComparisonTests(unittest.TestCase):
         before, after = report(), report()
         after["findings"][1]["status"] = "UNKNOWN"
         item = next(x for x in compare_reports(before, after)["changes"] if x["check"] == "ssh")
-        self.assertEqual((item["change"], item["before"]["status"], item["after"]["status"]), ("status_changed", "WARN", "UNKNOWN"))
+        self.assertEqual(
+            (item["change"], item["coverage_regressed"], item["before"]["status"], item["after"]["status"]),
+            ("status_changed", True, "WARN", "UNKNOWN"),
+        )
+
+    def test_coverage_regressed_flag(self):
+        cases = (
+            ("PASS", "UNKNOWN", True),
+            ("PASS", "SKIP", True),
+            ("WARN", "UNKNOWN", True),
+            ("WARN", "SKIP", True),
+            ("INFO", "UNKNOWN", True),
+            ("INFO", "SKIP", True),
+            ("UNKNOWN", "SKIP", False),
+            ("SKIP", "UNKNOWN", False),
+            ("UNKNOWN", "WARN", False),
+            ("SKIP", "PASS", False),
+            ("WARN", "INFO", False),
+        )
+        for old_status, new_status, expected in cases:
+            with self.subTest(old=old_status, new=new_status):
+                before, after = report(), report()
+                before["findings"][0]["status"] = old_status
+                after["findings"][0]["status"] = new_status
+                item = next(x for x in compare_reports(before, after)["changes"] if x["check"] == "firewall")
+                self.assertEqual(item["coverage_regressed"], expected)
+
+    def test_evidence_duplicate_count_change_detected(self):
+        before, after = report(), report()
+        before["findings"][0]["evidence"] = ["chain-a"]
+        after["findings"][0]["evidence"] = ["chain-a", "chain-a"]
+        item = next(x for x in compare_reports(before, after)["changes"] if x["check"] == "firewall")
+        self.assertEqual(item["change"], "details_changed")
+        self.assertFalse(item["coverage_regressed"])
 
     def test_evidence_and_description_change(self):
         for key, value in (("evidence", ["different chain"]), ("explanation", "new explanation")):
@@ -78,13 +111,15 @@ class ComparisonTests(unittest.TestCase):
             path.write_text(json.dumps(report()))
             with patch("arch_security_audit.cli.sys.platform", "win32"), patch("arch_security_audit.cli.CHECKS", {}), contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(main(["--compare", str(path), str(path), "--format", "json"]), 0)
-            self.assertEqual(len(json.loads(output.getvalue())["changes"]), 5)
+            self.assertEqual(len(json.loads(output.getvalue())["changes"]), 6)
         after = report()
         after["findings"][0]["title"] = "evil\x1b[31m"
+        after["findings"][1]["status"] = "UNKNOWN"
         with patch("arch_security_audit.cli.load_report", side_effect=[report(), after]), contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(main(["--compare", "a", "b"]), 0)
         self.assertNotIn("\x1b", output.getvalue())
         self.assertIn("\\x1b", output.getvalue())
+        self.assertIn("(coverage regressed)", output.getvalue())
 
     def test_cli_errors(self):
         with contextlib.redirect_stderr(io.StringIO()) as error:

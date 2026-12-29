@@ -1,9 +1,12 @@
 """Offline comparison of schema-1 reports. No security ranking is inferred."""
 
+from collections import Counter
 import json
 from pathlib import Path
 
 STATUSES = {"PASS", "WARN", "INFO", "UNKNOWN", "SKIP"}
+COVERED_STATUSES = {"PASS", "WARN", "INFO"}
+UNCOVERED_STATUSES = {"UNKNOWN", "SKIP"}
 MAX_BYTES = 4 * 1024 * 1024
 
 
@@ -64,17 +67,32 @@ def compare_reports(before, after):
     changes = []
     for name in sorted(old.keys() | new.keys()):
         left, right = old.get(name), new.get(name)
+        coverage_regressed = (
+            left is not None
+            and right is not None
+            and left["status"] in COVERED_STATUSES
+            and right["status"] in UNCOVERED_STATUSES
+        )
         if left is None:
             kind = "added"
         elif right is None:
             kind = "removed"
         elif left["status"] != right["status"]:
             kind = "status_changed"
-        elif any(left[k] != right[k] for k in ("title", "explanation", "suggestion")) or set(left["evidence"]) != set(right["evidence"]):
+        elif (
+            any(left[k] != right[k] for k in ("title", "explanation", "suggestion"))
+            or Counter(left["evidence"]) != Counter(right["evidence"])
+        ):
             kind = "details_changed"
         else:
             kind = "unchanged"
-        changes.append({"check": name, "change": kind, "before": left, "after": right})
+        changes.append({
+            "check": name,
+            "change": kind,
+            "coverage_regressed": coverage_regressed,
+            "before": left,
+            "after": right,
+        })
     return {
         "comparison_schema_version": 1, "demo": after["demo"], "target": after["target"],
         "note": "A cleared warning is not proof of a fix. Removed checks were not assessed in the later report. Verify that both reports describe the same host.",

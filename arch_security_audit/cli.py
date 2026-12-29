@@ -6,7 +6,7 @@ import platform
 import sys
 
 from . import __version__
-from .checks import CHECKS, Finding
+from .checks import CHECKS, Finding, validate_ssh_context
 from .compare import compare_reports, load_report
 
 
@@ -34,6 +34,10 @@ def demo_findings():
                 ["/usr/bin/sudo uid=0 gid=0 mode=4755"],
                 "DEMO: SUID can be legitimate; file contents were not executed.",
                 "Check package ownership of unfamiliar files."),
+        Finding("sockets", "INFO", "1 non-loopback listening socket",
+                ["tcp 0.0.0.0:22 (wildcard)"],
+                "DEMO: wildcard listeners accept connections on all matching interfaces unless filtered.",
+                "Confirm each exposed listener is intentional and covered by your firewall."),
     ]
 
 
@@ -45,10 +49,11 @@ def main(argv=None):
     parser.add_argument("--online", action="store_true", help="Allow checkupdates network access and temporary database writes (non-root)")
     parser.add_argument("--strict", action="store_true", help="Exit 2 on UNKNOWN, otherwise 1 on WARN, otherwise 0")
     parser.add_argument("--demo", action="store_true", help="Show fictional findings without inspecting the system")
+    parser.add_argument("--ssh-context", metavar="CONTEXT", help="Pass validated user=...,host=...,addr=... context to sshd -T -C")
     parser.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"), help="Compare two saved JSON reports offline")
     args = parser.parse_args(argv)
     if args.compare:
-        if args.only or args.online or args.demo or args.strict:
+        if args.only or args.online or args.demo or args.strict or args.ssh_context:
             parser.error("--compare supports --format only; audit options do not apply")
         try:
             result = compare_reports(*(load_report(name) for name in args.compare))
@@ -62,8 +67,9 @@ def main(argv=None):
             print(result["note"])
             for change in result["changes"]:
                 before, after = change["before"], change["after"]
+                regressed = " (coverage regressed)" if change.get("coverage_regressed") else ""
                 print(f"\n[{change['change']}] {terminal_safe(change['check'])}: "
-                      f"{before['status'] if before else 'not checked'} -> {after['status'] if after else 'not checked'}")
+                      f"{before['status'] if before else 'not checked'} -> {after['status'] if after else 'not checked'}{regressed}")
                 if change["change"] != "unchanged":
                     for label, finding in (("Before", before), ("After", after)):
                         if finding:
@@ -76,6 +82,16 @@ def main(argv=None):
     if sys.platform != "linux" and not args.demo:
         parser.error("Live checks require Linux. Use --demo on other operating systems.")
     selected = list(dict.fromkeys(args.only or CHECKS))
+    ssh_context = None
+    if args.ssh_context is not None:
+        if args.demo:
+            parser.error("--ssh-context does not apply to --demo")
+        if "ssh" not in selected:
+            parser.error("--ssh-context requires the ssh check")
+        try:
+            ssh_context = validate_ssh_context(args.ssh_context)
+        except ValueError as exc:
+            parser.error(f"Invalid --ssh-context: {exc}")
     if args.demo:
         findings = [item for item in demo_findings() if item.check in selected]
         target = "fictional demo; no host inspection"
@@ -90,7 +106,12 @@ def main(argv=None):
             if args.format == "text":
                 print(f"Checking {name}...", file=sys.stderr, flush=True)
             try:
-                findings.append(CHECKS[name](online=args.online) if name == "updates" else CHECKS[name]())
+                if name == "updates":
+                    findings.append(CHECKS[name](online=args.online))
+                elif name == "ssh" and ssh_context is not None:
+                    findings.append(CHECKS[name](context=ssh_context))
+                else:
+                    findings.append(CHECKS[name]())
             except (OSError, ValueError) as exc:
                 findings.append(Finding(name, "UNKNOWN", "Check failed", [str(exc)],
                                         "The observation is incomplete.", "Inspect the error and rerun this check."))
@@ -105,7 +126,7 @@ def main(argv=None):
         print(json.dumps(report, indent=2, ensure_ascii=True))
     else:
         print(f"arch-security-audit {__version__} | {terminal_safe(target)}")
-        print("Scope: five limited checks; findings are observations, not a security certification.")
+        print("Scope: six limited checks; findings are observations, not a security certification.")
         if not args.demo:
             print("Arch Linux is the supported target; other distributions may return UNKNOWN.")
         for item in findings:

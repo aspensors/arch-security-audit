@@ -2,6 +2,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from arch_security_audit import checks
 
 
@@ -38,6 +39,43 @@ class IncompleteInputTests(unittest.TestCase):
             self.assertEqual(result.status, "UNKNOWN")
             self.assertIn("wheel supplementary members: alice", result.evidence)
 
+    def test_non_utf8_gecos_and_comment_do_not_break_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "etc").mkdir()
+            (root / "etc/passwd").write_bytes(
+                b"# comment \xff\n"
+                b"root:x:0:0:\xc0\xff admin:/root:/bin/bash\n"
+                b"alice:x:1000:1000:Alice \xfe:/home/alice:/bin/bash\n"
+            )
+            (root / "etc/group").write_bytes(b"# \xff\nwheel:x:10:alice\n")
+            result = checks.privileges(root)
+            self.assertEqual(result.status, "INFO")
+            self.assertIn("Local UID 0 account: root", result.evidence)
+            self.assertIn("wheel supplementary members: alice", result.evidence)
+
+    def test_invalid_passwd_name_encoding_is_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "etc").mkdir()
+            (root / "etc/passwd").write_bytes(b"\xff:x:0:0::/:/bin/sh\n")
+            (root / "etc/group").write_text("wheel:x:10:alice\n")
+            result = checks.privileges(root)
+            self.assertEqual(result.status, "UNKNOWN")
+            self.assertIn("Malformed /etc/passwd entry", result.evidence)
+            self.assertIn("wheel supplementary members: alice", result.evidence)
+
+    def test_oversized_passwd_file_is_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "etc").mkdir()
+            (root / "etc/passwd").write_bytes(b"root:x:0:0::/:/bin/sh\n")
+            (root / "etc/group").write_text("wheel:x:10:alice\n")
+            with patch("arch_security_audit.checks.MAX_ACCOUNT_BYTES", 20):
+                result = checks.privileges(root)
+            self.assertEqual(result.status, "UNKNOWN")
+            self.assertIn("wheel supplementary members: alice", result.evidence)
+
     def test_blank_lines_comments_and_valid_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -47,6 +85,16 @@ class IncompleteInputTests(unittest.TestCase):
             self.assertEqual(checks.privileges(root).status, "INFO")
 
     def test_sshd_malformed_values_are_unknown(self):
-        valid = "permitrootlogin no\npasswordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes\n"
-        for text in (valid.replace("permitrootlogin no", "permitrootlogin typo"), valid.replace("pubkeyauthentication yes", "pubkeyauthentication maybe")):
+        valid = (
+            "permitrootlogin no\n"
+            "passwordauthentication no\n"
+            "kbdinteractiveauthentication no\n"
+            "pubkeyauthentication yes\n"
+            "permitemptypasswords no\n"
+        )
+        for text in (
+            valid.replace("permitrootlogin no", "permitrootlogin typo"),
+            valid.replace("pubkeyauthentication yes", "pubkeyauthentication maybe"),
+            valid.replace("permitemptypasswords no", "permitemptypasswords sometimes"),
+        ):
             self.assertEqual(checks.ssh(lambda _: checks.Command(0, text)).status, "UNKNOWN")
